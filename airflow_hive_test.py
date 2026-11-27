@@ -30,7 +30,7 @@ def test_hive_operations():
         port=port,
         username=username,
         auth=auth,
-        database="default",
+        database=database,
     )
 
     cursor = conn.cursor()
@@ -39,16 +39,15 @@ def test_hive_operations():
         # 1. Verify connection
         cursor.execute("SELECT 1")
         result = cursor.fetchone()
-
-        assert result[0] == 1, f"Unexpected connection result: {result}"
-
-        logger.info("STEP 1 PASSED: HiveServer2 connection successful")
+        assert result[0] == 1
+        logger.info("STEP 1 PASSED: Hive connection")
 
         # 2. Create test database
-        cursor.execute(f"CREATE DATABASE IF NOT EXISTS {database}")
+        #cursor.execute("DROP TABLE IF EXISTS employees")
+        #cursor.execute(f"CREATE DATABASE IF NOT EXISTS {database}")
         #cursor.execute(f"USE {database}")
 
-        logger.info("STEP 2 PASSED: Test database created")
+        #logger.info("STEP 2 PASSED: Test database created")
 
         # 3. Create test table
         cursor.execute("DROP TABLE IF EXISTS employees")
