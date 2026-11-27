@@ -131,7 +131,6 @@ def test_hive_operations():
     finally:
         # Clean up the dedicated test database.
         try:
-            cursor.execute("USE default")
             cursor.execute(
                 f"DROP DATABASE IF EXISTS {database} CASCADE"
             )
