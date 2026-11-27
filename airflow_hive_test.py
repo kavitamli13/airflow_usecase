@@ -46,7 +46,7 @@ def test_hive_operations():
 
         # 2. Create test database
         cursor.execute(f"CREATE DATABASE IF NOT EXISTS {database}")
-        cursor.execute(f"USE {database}")
+        #cursor.execute(f"USE {database}")
 
         logger.info("STEP 2 PASSED: Test database created")
 
