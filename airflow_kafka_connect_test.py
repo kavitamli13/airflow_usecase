@@ -52,7 +52,7 @@ POSTGRES_PORT = int(
     os.getenv("MY_POSTGRES_PORT", "5432")
 )
 
-POSTGRES_DATABASE = os.getenv(
+POSTGRES_DB = os.getenv(
     "MY_POSTGRES_DB",
     "data_warehouse",
 )
@@ -147,7 +147,7 @@ def create_jdbc_connector():
 
     jdbc_url = (
         f"jdbc:postgresql://{POSTGRES_HOST}:"
-        f"{POSTGRES_PORT}/{POSTGRES_DATABASE}"
+        f"{POSTGRES_PORT}/{POSTGRES_DB}"
     )
 
     connector_config = {
@@ -158,7 +158,7 @@ def create_jdbc_connector():
         "topics": KAFKA_TOPIC,
 
         "connection.url": jdbc_url,
-        "connection.user": POSTGRES_USERNAME,
+        "connection.user": POSTGRES_USER,
         "connection.password": POSTGRES_PASSWORD,
 
         "table.name.format": POSTGRES_TABLE,
