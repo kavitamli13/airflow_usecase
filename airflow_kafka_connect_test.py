@@ -35,7 +35,7 @@ CONNECT_REST_URL = (
 )
 
 # Kafka topic
-KAFKA_TOPIC = "fraud.transactions.raw"
+KAFKA_TOPIC = "data-platform-test"
 
 # Connector
 CONNECTOR_NAME = "airflow-postgres-jdbc-sink-test"
