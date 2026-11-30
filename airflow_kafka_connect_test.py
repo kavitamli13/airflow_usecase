@@ -43,12 +43,29 @@ CONNECTOR_NAME = "airflow-postgres-jdbc-sink-test"
 CONNECTOR_CLASS = "io.aiven.connect.jdbc.JdbcSinkConnector"
 
 # PostgreSQL configuration
-POSTGRES_HOST = "pg-primary.data-platform.svc.cluster.local"
-POSTGRES_PORT = "5432"
+POSTGRES_HOST = os.getenv(
+    "MY_POSTGRES_HOST",
+    "pg-primary.data-platform.svc.cluster.local",
+)
 
-POSTGRES_DATABASE = "<POSTGRES_DATABASE>"
-POSTGRES_USERNAME = "<POSTGRES_USERNAME>"
-POSTGRES_PASSWORD = "<POSTGRES_PASSWORD>"
+POSTGRES_PORT = int(
+    os.getenv("MY_POSTGRES_PORT", "5432")
+)
+
+POSTGRES_DATABASE = os.getenv(
+    "MY_POSTGRES_DB",
+    "data_warehouse",
+)
+
+POSTGRES_USER = os.getenv(
+    "MY_POSTGRES_USER",
+    "postgres",
+)
+
+POSTGRES_PASSWORD = os.getenv(
+    "MY_POSTGRES_PASSWORD",
+    "SuperSecretPassword",
+)
 
 # Destination table
 POSTGRES_TABLE = "kafka_connect_smoke_test"
@@ -268,6 +285,23 @@ def validate_connector_status():
         "JDBC Sink connector did not reach RUNNING state."
     )
 
+def restart_connector():
+
+    url = (
+        f"{connect_url()}/connectors/"
+        f"{CONNECTOR_NAME}/restart"
+    )
+
+    response = requests.post(
+        url,
+        auth=rest_auth(),
+        timeout=REQUEST_TIMEOUT
+    )
+
+    if response.status_code not in (200, 202, 204):
+        response.raise_for_status()
+
+    logging.info("Connector restart requested.")
 
 # ============================================================
 # DAG DEFINITION
@@ -325,9 +359,15 @@ with DAG(
         python_callable=validate_connector_status
     )
 
+    connector_restart = PythonOperator(
+        task_id="restart_jdbc_sink_connector",
+        python_callable=restart_connector
+    )
+
     (
         api_check
         >> plugin_check
         >> connector_create
+        >> connector_restart
         >> connector_status
     )
