@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 import logging
 import time
 import requests
-
+import os
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 
