@@ -3,9 +3,9 @@ from datetime import datetime, timedelta
 import re
 import time
 import uuid
-import textwrap
-
 import requests
+
+from urllib.parse import urlparse
 
 from airflow import DAG
 from airflow.hooks.base import BaseHook
@@ -34,13 +34,17 @@ EXPECTED_COUNTS = {
 }
 
 
-def get_flink_session():
+# ---------------------------------------------------------
+# FLINK CONNECTION AND JOBMANAGER DISCOVERY
+# ---------------------------------------------------------
+
+def get_flink_session(base_url=None):
 
     conn = BaseHook.get_connection(FLINK_CONNECTION)
 
     scheme = conn.schema or "http"
 
-    base_url = (
+    service_url = (
         f"{scheme}://{conn.host}:{conn.port or 8081}"
     )
 
@@ -49,8 +53,69 @@ def get_flink_session():
     # Internal Kubernetes requests must bypass corporate proxy.
     session.trust_env = False
 
-    return session, base_url
+    return session, base_url or service_url
 
+
+def discover_jobmanager_url(session, service_url):
+
+    response = session.get(
+        f"{service_url}/jars",
+        timeout=20
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    address = data.get("address")
+
+    if not address:
+        raise RuntimeError(
+            f"Could not discover JobManager address: {data}"
+        )
+
+    parsed = urlparse(address)
+
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or not parsed.port
+    ):
+        raise RuntimeError(
+            f"Invalid JobManager address returned by Flink: {address}"
+        )
+
+    # Verify discovered JobManager is reachable.
+    health = session.get(
+        f"{address}/overview",
+        timeout=20
+    )
+
+    health.raise_for_status()
+
+    print("Discovered JobManager:", address)
+
+    return address.rstrip("/")
+
+
+def get_jobmanager_url(ti):
+
+    address = ti.xcom_pull(
+        task_ids="build_and_upload_flink_jar",
+        key="flink_rest_url"
+    )
+
+    if not address:
+        raise RuntimeError(
+            "JobManager URL is missing from XCom"
+        )
+
+    return address
+
+
+# ---------------------------------------------------------
+# MAVEN BUILD SCRIPT AND FLINK WORDCOUNT APPLICATION
+# ---------------------------------------------------------
 
 def get_build_script(rest_url):
 
@@ -124,8 +189,6 @@ POM
 
 cat > src/main/java/com/example/WordCountJob.java <<'JAVA'
 package com.example;
-
-import java.util.Arrays;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.functions.FlatMapFunction;
@@ -328,6 +391,10 @@ echo "=== BUILD AND UPLOAD COMPLETED ==="
     )
 
 
+# ---------------------------------------------------------
+# TASK 1: BUILD AND UPLOAD FLINK JAR
+# ---------------------------------------------------------
+
 def build_and_upload_flink_jar(**context):
 
     config.load_incluster_config()
@@ -335,21 +402,38 @@ def build_and_upload_flink_jar(**context):
     batch_api = client.BatchV1Api()
     core_api = client.CoreV1Api()
 
+    ti = context["ti"]
+
     job_name = (
         "flink-airflow-build-"
         + uuid.uuid4().hex[:8]
     )
-
-    ti = context["ti"]
 
     ti.xcom_push(
         key="build_job_name",
         value=job_name
     )
 
-    _, rest_url = get_flink_session()
+    # Discover the JobManager through the Flink Service.
+    session, service_url = get_flink_session()
 
-    build_script = get_build_script(rest_url)
+    jobmanager_url = discover_jobmanager_url(
+        session,
+        service_url
+    )
+
+    parsed = urlparse(jobmanager_url)
+    jobmanager_host = parsed.hostname
+
+    # Persist endpoint for all downstream operations.
+    ti.xcom_push(
+        key="flink_rest_url",
+        value=jobmanager_url
+    )
+
+    print("Using JobManager endpoint:", jobmanager_url)
+
+    build_script = get_build_script(jobmanager_url)
 
     container = client.V1Container(
         name="builder",
@@ -375,7 +459,17 @@ def build_and_upload_flink_jar(**context):
             ),
             client.V1EnvVar(
                 name="NO_PROXY",
-                value="localhost,127.0.0.1,.svc,.cluster.local"
+                value=(
+                    "localhost,127.0.0.1,.svc,.cluster.local,"
+                    + jobmanager_host
+                )
+            ),
+            client.V1EnvVar(
+                name="no_proxy",
+                value=(
+                    "localhost,127.0.0.1,.svc,.cluster.local,"
+                    + jobmanager_host
+                )
             ),
         ],
         resources=client.V1ResourceRequirements(
@@ -479,12 +573,35 @@ def build_and_upload_flink_jar(**context):
         value=jar_id
     )
 
+    # Verify the JAR is visible on the same JobManager.
+    verify = session.get(
+        f"{jobmanager_url}/jars",
+        timeout=20
+    )
+
+    verify.raise_for_status()
+
+    uploaded_files = verify.json().get("files", [])
+
+    if not any(item.get("id") == jar_id for item in uploaded_files):
+        raise RuntimeError(
+            f"Uploaded JAR {jar_id} is not visible on "
+            f"{jobmanager_url}"
+        )
+
+    print("JAR verified on JobManager:", jobmanager_url)
+
     return {
         "status": "PASS",
         "build_job": job_name,
-        "jar_id": jar_id
+        "jar_id": jar_id,
+        "jobmanager_url": jobmanager_url
     }
 
+
+# ---------------------------------------------------------
+# TASK 2: SUBMIT FLINK JOB
+# ---------------------------------------------------------
 
 def submit_flink_job(**context):
 
@@ -498,7 +615,11 @@ def submit_flink_job(**context):
     if not jar_id:
         raise RuntimeError("Flink JAR ID is missing")
 
-    session, base_url = get_flink_session()
+    jobmanager_url = get_jobmanager_url(ti)
+
+    session, base_url = get_flink_session(
+        jobmanager_url
+    )
 
     response = session.post(
         f"{base_url}/jars/{jar_id}/run",
@@ -525,14 +646,20 @@ def submit_flink_job(**context):
         value=job_id
     )
 
+    print("Flink JobManager:", base_url)
     print("Flink job submitted:", job_id)
 
     return {
         "status": "PASS",
         "job_id": job_id,
-        "jar_id": jar_id
+        "jar_id": jar_id,
+        "jobmanager_url": base_url
     }
 
+
+# ---------------------------------------------------------
+# TASK 3: MONITOR AND VERIFY FLINK JOB
+# ---------------------------------------------------------
 
 def monitor_and_verify_flink_job(**context):
 
@@ -546,7 +673,13 @@ def monitor_and_verify_flink_job(**context):
     if not job_id:
         raise RuntimeError("Flink Job ID is missing")
 
-    session, base_url = get_flink_session()
+    jobmanager_url = get_jobmanager_url(ti)
+
+    session, base_url = get_flink_session(
+        jobmanager_url
+    )
+
+    print("Monitoring through JobManager:", base_url)
 
     deadline = time.time() + 300
 
@@ -637,9 +770,14 @@ def monitor_and_verify_flink_job(**context):
         "job_id": job_id,
         "final_state": final_state,
         "expected_counts": EXPECTED_COUNTS,
-        "actual_counts": actual_counts
+        "actual_counts": actual_counts,
+        "jobmanager_url": base_url
     }
 
+
+# ---------------------------------------------------------
+# TASK 4: CLEANUP FLINK JAR AND KUBERNETES BUILD JOB
+# ---------------------------------------------------------
 
 def cleanup_flink_resources(**context):
 
@@ -655,10 +793,17 @@ def cleanup_flink_resources(**context):
         key="build_job_name"
     )
 
-    if jar_id:
+    jobmanager_url = ti.xcom_pull(
+        task_ids="build_and_upload_flink_jar",
+        key="flink_rest_url"
+    )
+
+    if jar_id and jobmanager_url:
 
         try:
-            session, base_url = get_flink_session()
+            session, base_url = get_flink_session(
+                jobmanager_url
+            )
 
             response = session.delete(
                 f"{base_url}/jars/{jar_id}",
@@ -672,10 +817,19 @@ def cleanup_flink_resources(**context):
                     response.text
                 )
             else:
-                print("Uploaded JAR cleanup completed")
+                print(
+                    "Uploaded JAR cleanup completed:",
+                    jar_id
+                )
 
         except Exception as exc:
             print("JAR cleanup error:", exc)
+
+    elif jar_id:
+        print(
+            "Cannot safely clean JAR: "
+            "JobManager endpoint is missing"
+        )
 
     if job_name:
 
@@ -690,7 +844,10 @@ def cleanup_flink_resources(**context):
                 propagation_policy="Background"
             )
 
-            print("Build Job cleanup completed:", job_name)
+            print(
+                "Build Job cleanup completed:",
+                job_name
+            )
 
         except ApiException as exc:
             if exc.status != 404:
@@ -698,6 +855,10 @@ def cleanup_flink_resources(**context):
 
     return {"cleanup": "COMPLETED"}
 
+
+# ---------------------------------------------------------
+# DAG CONFIGURATION
+# ---------------------------------------------------------
 
 default_args = {
     "owner": "data-platform",
