@@ -231,7 +231,7 @@ def commit_validation_namespace(**context):
     )
 
     commit_url = (
-        f"{base_url}/trees/{branch_ref}/history/commit"
+        f"{base}/trees/{branch_ref}/history/commit"
     )
 
     commit_response = session.post(
