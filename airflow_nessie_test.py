@@ -173,6 +173,7 @@ def commit_validation_namespace(**context):
     )
 
     branch = branch_info["branch"]
+    branch_name = branch_info["branch"]
     elements = branch_info["namespace_elements"]
 
     namespace_content = {
