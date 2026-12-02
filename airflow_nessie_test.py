@@ -211,8 +211,20 @@ def commit_validation_namespace(**context):
         json.dumps(namespace_content),
     )
 
+    # Retrieve the latest branch HEAD before committing
+    head_response = session.get(
+        f"{base}/trees/{branch}",
+        timeout=20,
+    )
+    head_response.raise_for_status()
+
+    current_hash = head_response.json()["reference"]["hash"]
+
+    logger.info("Current branch HEAD before commit: %s", current_hash)
+
     response = session.post(
         f"{base}/trees/{branch}/history/commit",
+        params={"expectedHash": current_hash},
         json=commit_payload,
         timeout=30,
     )
