@@ -222,12 +222,34 @@ def commit_validation_namespace(**context):
 
     logger.info("Current branch HEAD before commit: %s", current_hash)
 
-    response = session.post(
-        f"{base}/trees/{branch}/history/commit",
-        params={"expectedHash": current_hash},
+    from urllib.parse import quote
+
+    branch_ref = quote(
+        f"{branch_name}@{current_hash}",
+        safe="@",
+    )
+
+    commit_url = (
+        f"{base_url}/trees/{branch_ref}/history/commit"
+    )
+
+    commit_response = session.post(
+        commit_url,
         json=commit_payload,
         timeout=30,
     )
+
+    print("Commit HTTP status:", commit_response.status_code)
+    print("Commit response:", commit_response.text)
+
+    if commit_response.status_code not in (200, 201):
+        raise RuntimeError(
+            f"Nessie commit failed: "
+            f"{commit_response.status_code} - "
+            f"{commit_response.text}"
+        )
+
+    commit_result = commit_response.json()
 
     logger.info(
         "Commit HTTP %s: %s",
