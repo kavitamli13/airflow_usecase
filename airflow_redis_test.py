@@ -141,12 +141,14 @@ def create_sentinel_client(config):
     return sentinel
 
 
+
 def discover_master_name(sentinel, configured_name):
     """
-    Query SENTINEL MASTERS and select the configured master.
+    Query SENTINEL MASTERS and normalize Redis-py response formats.
 
-    If no master name is configured, use the only discovered
-    master. Fail rather than choosing ambiguously.
+    Handles:
+      - Dictionary responses
+      - Alternating key/value list responses
     """
 
     master_records = sentinel.sentinels[0].execute_command(
@@ -159,11 +161,36 @@ def discover_master_name(sentinel, configured_name):
             "Sentinel returned no monitored masters"
         )
 
-    discovered_names = [
-        record.get("name")
-        for record in master_records
-        if record.get("name")
-    ]
+    discovered_names = []
+
+    for record in master_records:
+
+        if isinstance(record, dict):
+            normalized = record
+
+        elif isinstance(record, (list, tuple)):
+            if len(record) % 2 != 0:
+                raise RuntimeError(
+                    f"Unexpected Sentinel master record: {record}"
+                )
+
+            normalized = {
+                str(record[i]): record[i + 1]
+                for i in range(0, len(record), 2)
+            }
+
+        else:
+            raise RuntimeError(
+                f"Unsupported Sentinel response format: "
+                f"{type(record).__name__}"
+            )
+
+        master_name = normalized.get("name")
+
+        if master_name:
+            discovered_names.append(
+                str(master_name)
+            )
 
     logging.info(
         "Sentinel monitored masters: %s",
@@ -181,11 +208,12 @@ def discover_master_name(sentinel, configured_name):
 
     if len(discovered_names) != 1:
         raise RuntimeError(
-            "Cannot select a Redis master automatically. "
+            "Cannot select Redis master automatically. "
             f"Discovered masters: {discovered_names}"
         )
 
     return discovered_names[0]
+
 
 
 def get_redis_master_client(sentinel, config, master_name):
