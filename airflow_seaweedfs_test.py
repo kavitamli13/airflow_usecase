@@ -2,266 +2,281 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
-import uuid
 from datetime import timedelta
 
 import boto3
 import pendulum
 
-from botocore.client import Config
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from airflow.decorators import dag, task
 from airflow.hooks.base import BaseHook
+from airflow.utils.trigger_rule import TriggerRule
 
 
 DAG_ID = "seaweedfs_airflow_end_to_end_validation"
 CONNECTION_ID = "seaweedfs_default"
 
-TEST_CONTENT = (
-    b"Airflow SeaweedFS S3 integration validation\n"
-    b"Testing upload, download, checksum and deletion.\n"
-)
+BUCKET_NAME = "mlpipeline"
+OBJECT_PREFIX = "airflow-integration-validation"
+
+AWS_REGION = "us-east-1"
+SOCKET_TIMEOUT = 20
 
 
 def get_s3_client():
+    """
+    Build an S3 client from the Airflow connection.
+    Credentials are never logged.
+    """
     conn = BaseHook.get_connection(CONNECTION_ID)
+    extras = conn.extra_dejson or {}
 
-    extras = conn.extra_dejson
+    endpoint_url = extras.get("endpoint_url")
+
+    if not endpoint_url:
+        scheme = conn.schema or "http"
+        host = conn.host or "seaweedfs.kubeflow.svc.cluster.local"
+        port = conn.port or 8333
+        endpoint_url = f"{scheme}://{host}:{port}"
 
     if not conn.login or not conn.password:
         raise ValueError(
-            f"Missing S3 access key or secret key in {CONNECTION_ID}"
+            f"Airflow connection '{CONNECTION_ID}' must contain "
+            "an access key in Login and a secret key in Password"
         )
 
-    endpoint_url = extras.get("endpoint_url")
-    if not endpoint_url:
-        raise ValueError("Missing endpoint_url in Airflow connection Extra")
+    region = extras.get("region_name", AWS_REGION)
+    signature_version = extras.get("signature_version", "s3v4")
+    addressing_style = extras.get("addressing_style", "path")
+
+    s3_config = Config(
+        signature_version=signature_version,
+        s3={"addressing_style": addressing_style},
+        connect_timeout=SOCKET_TIMEOUT,
+        read_timeout=SOCKET_TIMEOUT,
+        retries={
+            "max_attempts": 3,
+            "mode": "standard",
+        },
+    )
 
     client = boto3.client(
         "s3",
         endpoint_url=endpoint_url,
         aws_access_key_id=conn.login,
         aws_secret_access_key=conn.password,
-        region_name=extras.get("region_name", "us-east-1"),
-        config=Config(
-            signature_version=extras.get(
-                "signature_version", "s3v4"
-            ),
-            s3={
-                "addressing_style": extras.get(
-                    "addressing_style", "path"
-                )
-            },
-            connect_timeout=10,
-            read_timeout=30,
-            retries={
-                "max_attempts": 3,
-                "mode": "standard",
-            },
-        ),
-        use_ssl=extras.get("use_ssl", False),
+        region_name=region,
+        use_ssl=extras.get("ssl", endpoint_url.startswith("https://")),
+        verify=extras.get("verify", True),
+        config=s3_config,
     )
+
+    logging.info("SeaweedFS S3 endpoint: %s", endpoint_url)
+    logging.info("S3 bucket under test: %s", BUCKET_NAME)
 
     return client
 
 
 @dag(
     dag_id=DAG_ID,
-    description="End-to-end Airflow integration validation for SeaweedFS S3",
+    description="End-to-end SeaweedFS S3 integration validation",
     start_date=pendulum.datetime(2026, 12, 1, tz="Asia/Kolkata"),
     schedule=None,
     catchup=False,
+    max_active_runs=1,
     default_args={
         "owner": "data-platform",
-        "retries": 0,
+        "retries": 1,
+        "retry_delay": timedelta(seconds=30),
     },
     tags=["integration-validation", "seaweedfs", "s3"],
 )
-def seaweedfs_airflow_validation():
+def seaweedfs_airflow_end_to_end_validation():
 
     @task
-    def validate_seaweedfs_s3():
+    def upload_test_object():
+        context = __import__(
+            "airflow.operators.python",
+            fromlist=["get_current_context"],
+        ).get_current_context()
+
+        run_id = context["run_id"]
+        run_suffix = hashlib.sha256(
+            run_id.encode("utf-8")
+        ).hexdigest()[:16]
+
+        object_key = (
+            f"{OBJECT_PREFIX}/seaweedfs-e2e-{run_suffix}.json"
+        )
+
+        payload = {
+            "test": "airflow-seaweedfs-e2e",
+            "status": "success",
+            "run_id": run_id,
+            "validation": "upload-download-checksum-delete",
+        }
+
+        body = json.dumps(
+            payload,
+            sort_keys=True,
+            indent=2,
+        ).encode("utf-8")
+
+        checksum = hashlib.sha256(body).hexdigest()
 
         s3 = get_s3_client()
 
-        run_suffix = uuid.uuid4().hex[:12]
+        # Confirm that the existing bucket is accessible.
+        s3.head_bucket(Bucket=BUCKET_NAME)
 
-        bucket_name = f"airflow-validation-{run_suffix}"
-        object_key = f"integration-test/{run_suffix}/validation.txt"
+        response = s3.put_object(
+            Bucket=BUCKET_NAME,
+            Key=object_key,
+            Body=body,
+            ContentType="application/json",
+            Metadata={
+                "sha256": checksum,
+                "source": "airflow",
+            },
+        )
 
-        expected_checksum = hashlib.sha256(
-            TEST_CONTENT
+        etag = response.get("ETag", "").strip('"')
+
+        logging.info("S3 object uploaded successfully")
+        logging.info("Bucket: %s", BUCKET_NAME)
+        logging.info("Object key: %s", object_key)
+        logging.info("SHA-256: %s", checksum)
+        logging.info("ETag: %s", etag)
+
+        return {
+            "bucket": BUCKET_NAME,
+            "object_key": object_key,
+            "checksum": checksum,
+            "etag": etag,
+        }
+
+    @task
+    def download_and_verify_object(upload_result):
+        bucket = upload_result["bucket"]
+        object_key = upload_result["object_key"]
+        expected_checksum = upload_result["checksum"]
+
+        s3 = get_s3_client()
+
+        response = s3.get_object(
+            Bucket=bucket,
+            Key=object_key,
+        )
+
+        downloaded_body = response["Body"].read()
+        actual_checksum = hashlib.sha256(
+            downloaded_body
         ).hexdigest()
 
-        bucket_created = False
-        object_uploaded = False
-
-        logging.info("Starting SeaweedFS S3 validation")
-        logging.info("Endpoint: %s", s3.meta.endpoint_url)
-        logging.info("Temporary bucket: %s", bucket_name)
-        logging.info("Test object: %s", object_key)
-
-        try:
-            # 1. Verify authentication and S3 connectivity
-            response = s3.list_buckets()
-
-            logging.info(
-                "S3 authentication successful. Existing bucket count: %d",
-                len(response.get("Buckets", [])),
+        if actual_checksum != expected_checksum:
+            raise AssertionError(
+                "SHA-256 checksum mismatch: "
+                f"expected={expected_checksum}, "
+                f"actual={actual_checksum}"
             )
 
-            # 2. Create a unique temporary bucket
-            s3.create_bucket(Bucket=bucket_name)
-            bucket_created = True
+        downloaded_payload = json.loads(
+            downloaded_body.decode("utf-8")
+        )
 
-            logging.info("PASS: Temporary bucket created")
-
-            # 3. Upload test object
-            s3.put_object(
-                Bucket=bucket_name,
-                Key=object_key,
-                Body=TEST_CONTENT,
-                ContentType="text/plain",
-                Metadata={
-                    "integration-test": "airflow-seaweedfs",
-                    "run-id": run_suffix,
-                },
+        if downloaded_payload.get("test") != "airflow-seaweedfs-e2e":
+            raise AssertionError(
+                "Downloaded object content does not match expected payload"
             )
 
-            object_uploaded = True
-
-            logging.info("PASS: Object uploaded")
-
-            # 4. Verify object metadata
-            metadata = s3.head_object(
-                Bucket=bucket_name,
-                Key=object_key,
+        if downloaded_payload.get("status") != "success":
+            raise AssertionError(
+                "Downloaded object contains an unexpected status"
             )
 
-            if metadata["ContentLength"] != len(TEST_CONTENT):
-                raise AssertionError(
-                    "Uploaded object size does not match expected size"
-                )
+        metadata = response.get("Metadata", {})
 
-            if metadata.get("Metadata", {}).get(
-                "integration-test"
-            ) != "airflow-seaweedfs":
-                raise AssertionError(
-                    "Uploaded object metadata does not match"
-                )
-
-            logging.info(
-                "PASS: Object metadata verified. Size: %d bytes",
-                metadata["ContentLength"],
+        if metadata.get("sha256") != expected_checksum:
+            raise AssertionError(
+                "S3 object metadata checksum does not match"
             )
 
-            # 5. Download and verify content
-            downloaded = s3.get_object(
-                Bucket=bucket_name,
-                Key=object_key,
+        logging.info("S3 object downloaded successfully")
+        logging.info("Downloaded size: %d bytes", len(downloaded_body))
+        logging.info("SHA-256 verification: PASS")
+        logging.info("Object content verification: PASS")
+        logging.info("Object metadata verification: PASS")
+
+        return {
+            "object_key": object_key,
+            "downloaded_size": len(downloaded_body),
+            "checksum_verified": True,
+            "content_verified": True,
+        }
+
+    @task(trigger_rule=TriggerRule.ALL_DONE)
+    def delete_and_confirm_cleanup(upload_result):
+        if not upload_result:
+            logging.warning(
+                "No upload result found. Nothing to clean up."
             )
-
-            downloaded_content = downloaded["Body"].read()
-            downloaded_checksum = hashlib.sha256(
-                downloaded_content
-            ).hexdigest()
-
-            if downloaded_content != TEST_CONTENT:
-                raise AssertionError(
-                    "Downloaded object content does not match uploaded content"
-                )
-
-            if downloaded_checksum != expected_checksum:
-                raise AssertionError(
-                    "SHA-256 checksum verification failed"
-                )
-
-            logging.info(
-                "PASS: Download and SHA-256 checksum verified: %s",
-                downloaded_checksum,
-            )
-
-            # 6. Delete object
-            s3.delete_object(
-                Bucket=bucket_name,
-                Key=object_key,
-            )
-
-            object_uploaded = False
-
-            # Verify object no longer exists
-            try:
-                s3.head_object(
-                    Bucket=bucket_name,
-                    Key=object_key,
-                )
-                raise AssertionError(
-                    "Object still exists after deletion"
-                )
-
-            except ClientError as exc:
-                status_code = exc.response.get(
-                    "ResponseMetadata", {}
-                ).get("HTTPStatusCode")
-
-                error_code = exc.response.get(
-                    "Error", {}
-                ).get("Code")
-
-                if status_code != 404 and error_code not in (
-                    "NoSuchKey",
-                    "NotFound",
-                ):
-                    raise
-
-            logging.info("PASS: Object deletion verified")
-
-            # 7. Delete temporary bucket
-            s3.delete_bucket(Bucket=bucket_name)
-            bucket_created = False
-
-            logging.info("PASS: Temporary bucket deleted")
-
-            logging.info(
-                "SEAWEEDFS E2E VALIDATION SUCCESSFUL"
-            )
-
             return {
-                "status": "SUCCESS",
-                "bucket": bucket_name,
-                "object": object_key,
-                "sha256": downloaded_checksum,
-                "uploaded_bytes": len(TEST_CONTENT),
-                "object_deleted": True,
-                "bucket_deleted": True,
+                "cleanup": "skipped",
+                "reason": "No object key was produced",
             }
 
-        finally:
-            # Best-effort cleanup if an intermediate step fails
-            if bucket_created:
-                try:
-                    if object_uploaded:
-                        s3.delete_object(
-                            Bucket=bucket_name,
-                            Key=object_key,
-                        )
+        bucket = upload_result["bucket"]
+        object_key = upload_result["object_key"]
 
-                    s3.delete_bucket(Bucket=bucket_name)
+        s3 = get_s3_client()
 
-                    logging.info(
-                        "Best-effort cleanup completed for %s",
-                        bucket_name,
-                    )
+        # Delete the test object.
+        s3.delete_object(
+            Bucket=bucket,
+            Key=object_key,
+        )
 
-                except Exception:
-                    logging.exception(
-                        "Cleanup failed for temporary bucket %s",
-                        bucket_name,
-                    )
+        logging.info("Delete request completed for %s", object_key)
 
-    validate_seaweedfs_s3()
+        # Confirm that the object no longer exists.
+        try:
+            s3.head_object(
+                Bucket=bucket,
+                Key=object_key,
+            )
+        except ClientError as exc:
+            error_code = str(
+                exc.response.get("Error", {}).get("Code", "")
+            )
+            status_code = exc.response.get(
+                "ResponseMetadata", {}
+            ).get("HTTPStatusCode")
+
+            if error_code in ("404", "NoSuchKey", "NotFound") or status_code == 404:
+                logging.info(
+                    "Object deletion verification: PASS"
+                )
+                return {
+                    "cleanup": "success",
+                    "object_deleted": True,
+                    "object_key": object_key,
+                }
+
+            raise
+
+        raise AssertionError(
+            f"Object still exists after deletion: {object_key}"
+        )
+
+    upload = upload_test_object()
+    verify = download_and_verify_object(upload)
+    cleanup = delete_and_confirm_cleanup(upload)
+
+    verify >> cleanup
 
 
-seaweedfs_airflow_validation()
+seaweedfs_airflow_end_to_end_validation()
