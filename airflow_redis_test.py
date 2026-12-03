@@ -50,19 +50,8 @@ TEST_KEY_TTL = 300
 # Connection and Sentinel helpers
 # ---------------------------------------------------------------------
 
+
 def get_redis_configuration():
-    """
-    Read Redis Sentinel configuration from Airflow connection.
-
-    Optional connection extras:
-        sentinel_master_name
-        sentinel_username
-        sentinel_password
-        socket_timeout
-        socket_connect_timeout
-        ssl
-    """
-
     conn = BaseHook.get_connection(CONNECTION_ID)
 
     raw_host = (conn.host or "").strip()
@@ -80,23 +69,7 @@ def get_redis_configuration():
         host = raw_host
         port = conn.port or 26379
 
-    if not host:
-        raise ValueError("Redis Sentinel hostname is empty")
-
     extras = conn.extra_dejson or {}
-
-    timeout = int(
-        extras.get("socket_timeout", SOCKET_TIMEOUT)
-    )
-
-    connect_timeout = int(
-        extras.get("socket_connect_timeout", SOCKET_TIMEOUT)
-    )
-
-    sentinel_master_name = extras.get(
-        "sentinel_master_name",
-        DEFAULT_SENTINEL_MASTER,
-    )
 
     # Redis master authentication.
     master_auth = {}
@@ -107,45 +80,45 @@ def get_redis_configuration():
     if conn.password:
         master_auth["password"] = conn.password
 
-    # Sentinel authentication can be different from Redis master auth.
+    # Sentinel is unauthenticated in the current deployment.
+    # Only configure Sentinel authentication if explicitly
+    # supplied through separate Extra JSON credentials.
     sentinel_auth = {}
 
-    sentinel_username = extras.get("sentinel_username")
-    sentinel_password = extras.get("sentinel_password")
+    if extras.get("sentinel_username"):
+        sentinel_auth["username"] = extras["sentinel_username"]
 
-    if sentinel_username:
-        sentinel_auth["username"] = sentinel_username
-    elif conn.login:
-        sentinel_auth["username"] = conn.login
-
-    if sentinel_password:
-        sentinel_auth["password"] = sentinel_password
-    elif conn.password:
-        sentinel_auth["password"] = conn.password
+    if extras.get("sentinel_password"):
+        sentinel_auth["password"] = extras["sentinel_password"]
 
     common_options = {
         "decode_responses": True,
-        "socket_timeout": timeout,
-        "socket_connect_timeout": connect_timeout,
+        "socket_timeout": int(
+            extras.get("socket_timeout", SOCKET_TIMEOUT)
+        ),
+        "socket_connect_timeout": int(
+            extras.get("socket_connect_timeout", SOCKET_TIMEOUT)
+        ),
     }
 
-    # Optional TLS support.
     if extras.get("ssl"):
         common_options["ssl"] = True
-
-        if extras.get("ssl_cert_reqs"):
-            common_options["ssl_cert_reqs"] = (
-                extras["ssl_cert_reqs"]
-            )
 
     return {
         "host": host,
         "port": int(port),
-        "master_name": sentinel_master_name,
+        "master_name": extras.get(
+            "master_name",
+            extras.get(
+                "sentinel_master_name",
+                DEFAULT_SENTINEL_MASTER,
+            ),
+        ),
         "master_auth": master_auth,
         "sentinel_auth": sentinel_auth,
         "common_options": common_options,
     }
+
 
 
 def create_sentinel_client(config):
