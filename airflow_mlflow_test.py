@@ -235,6 +235,11 @@ def mlflow_integration():
     # TASK 3: VERIFY LOGGED RESULTS
     # --------------------------------------------------
 
+    
+    # --------------------------------------------------
+    # TASK 3: VERIFY LOGGED RESULTS
+    # --------------------------------------------------
+
     @task
     def verify_mlflow_results(experiment_result):
 
@@ -252,8 +257,20 @@ def mlflow_integration():
 
         run = response.json()["run"]
 
-        logged_params = run["data"]["params"]
-        logged_metrics = run["data"]["metrics"]
+        # MLflow returns params and metrics as lists.
+        # Convert them into dictionaries for validation.
+        logged_params = {
+            item["key"]: item["value"]
+            for item in run["data"].get("params", [])
+        }
+
+        logged_metrics = {
+            item["key"]: item["value"]
+            for item in run["data"].get("metrics", [])
+        }
+
+        logger.info("Retrieved parameters: %s", logged_params)
+        logger.info("Retrieved metrics: %s", logged_metrics)
 
         # Validate parameters
         for key, expected in experiment_result["parameters"].items():
