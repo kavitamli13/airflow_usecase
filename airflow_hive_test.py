@@ -21,7 +21,7 @@ def test_hive_operations():
     username = connection.login or "airflow"
     auth = extra.get("auth_mechanism", "NONE")
 
-    database = "airflow_integration_test"
+    database = "default"
 
     logger.info("Connecting to HiveServer2: %s:%s", host, port)
 
@@ -41,6 +41,17 @@ def test_hive_operations():
         result = cursor.fetchone()
         assert result[0] == 1
         logger.info("STEP 1 PASSED: Hive connection")
+        cursor.execute("""
+            CREATE DATABASE IF NOT EXISTS airflow_integration_test
+        """)
+
+        cursor.execute("""
+            SHOW DATABASES LIKE 'airflow_integration_test'
+        """)
+
+        logger.info("Database verification: %s", cursor.fetchall())
+
+        cursor.execute("USE airflow_integration_test")
 
         # 2. Create test database
         #cursor.execute("DROP TABLE IF EXISTS employees")
