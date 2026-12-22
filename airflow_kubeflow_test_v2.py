@@ -119,12 +119,12 @@ def kubeflow_smoke_test():
         return submit(pipeline, "failure-path", {})
 
     @task(retries=0)
-    def expect_success(run_id: str):
-        assert_state(run_id, "SUCCEEDED")
+    def expect_success(kfp_run_id: str):
+        assert_state(kfp_run_id, "SUCCEEDED")
 
     @task(retries=0)
-    def expect_failure(run_id: str):
-        assert_state(run_id, "FAILED")
+    def expect_failure(kfp_run_id: str):
+        assert_state(kfp_run_id, "FAILED")
 
     @task(trigger_rule="all_done")
     def cleanup(run_ids):
