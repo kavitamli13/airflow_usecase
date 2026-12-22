@@ -4,36 +4,39 @@ Apicurio Registry 3.x smoke test (Core REST API v3), driven from Airflow.
 Checks: API reachability, schema registration, read back, compatible new
 version, rejection of an incompatible version, cleanup.
 
-Environment variables:
-  APICURIO_URL    e.g. http://<service>.<namespace>.svc.cluster.local:8080
-  APICURIO_TOKEN  Bearer token, only if authentication is enabled
+Airflow connection "apicurio_default" (type HTTP): Schema (http/https), Host,
+Port, and Password (bearer token, only if authentication is enabled).
+
+Updated V2
 """
 import json
-import os
 import uuid
 from datetime import datetime, timedelta
 
 try:  # Airflow 3
-    from airflow.sdk import dag, task
+    from airflow.sdk import BaseHook, dag, task
 except ImportError:  # Airflow 2.7+
     from airflow.decorators import dag, task
+    from airflow.hooks.base import BaseHook
 
-BASE_URL = os.getenv("APICURIO_URL", "http://apicurio-registry.apicurio.svc.cluster.local:8080")
+CONN_ID = "apicurio_default"
 GROUP = "airflow-smoke-test"
 
 
 def call(method, path, expected=(200, 204), **kwargs):
     import requests
 
-    try:  # Airflow 3
-        from airflow.sdk import BaseHook
-    except ImportError:  # Airflow 2
-        from airflow.hooks.base import BaseHook
-
-    conn = BaseHook.get_connection("apicurio_default")
+    conn = BaseHook.get_connection(CONN_ID)
     headers = {"Authorization": f"Bearer {conn.password}"} if conn.password else {}
-    base = f"{conn.schema or 'http'}://{conn.host}:{conn.port or 8080}"
-    url = f"{base}/apis/registry/v3{path}"
+    host = conn.host if "://" in conn.host else f"{conn.schema or 'http'}://{conn.host}"
+    if conn.port:
+        host = f"{host.rstrip('/')}:{conn.port}"
+    url = f"{host.rstrip('/')}/apis/registry/v3{path}"
+    response = requests.request(method, url, headers=headers, timeout=30, **kwargs)
+    print(method, url, response.status_code)
+    if response.status_code not in expected:
+        raise AssertionError(f"Expected {expected}, got {response.status_code}: {response.text[:500]}")
+    return response
 
 
 def avro(fields):
