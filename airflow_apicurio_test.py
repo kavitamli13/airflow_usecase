@@ -7,7 +7,7 @@ version, rejection of an incompatible version, cleanup.
 Airflow connection "apicurio_default" (type HTTP): Schema (http/https), Host,
 Port, and Password (bearer token, only if authentication is enabled).
 
-Updated V2
+Updated V3
 """
 import json
 import uuid
@@ -91,8 +91,11 @@ def apicurio_smoke_test():
     def reject_incompatible_version(artifact: str):
         # A new required field without a default must be refused
         price = {"name": "price", "type": "double"}
-        call("POST", f"/groups/{GROUP}/artifacts/{artifact}/versions",
-             expected=(409,), json={"version": "3", "content": avro([SYMBOL, price])})
+        response = call("POST", f"/groups/{GROUP}/artifacts/{artifact}/versions",
+                        expected=(400, 409), json={"version": "3", "content": avro([SYMBOL, price])})
+        # A 400 can also mean a malformed request, so confirm the rule caused it
+        error = response.json()
+        assert error.get("name") == "RuleViolationException", f"Rejected for another reason: {error}"
 
     @task
     def cleanup(artifact):
