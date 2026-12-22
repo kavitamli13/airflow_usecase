@@ -85,22 +85,23 @@ def kubeflow_smoke_test():
     def submit_happy_path() -> str:
         from kfp import dsl
 
-        @dsl.component(base_image="python:3.11")
-        def add(a: int, b: int, out: dsl.Output[dsl.Dataset]) -> int:
-            with open(out.path, "w") as f:
-                f.write(str(a + b))
-            return a + b
+        # Plain shell containers: nothing is pip-installed, so no internet is needed
+        @dsl.container_component
+        def add(a: int, b: int, out: dsl.Output[dsl.Dataset], total: dsl.OutputPath(int)):
+            script = 'mkdir -p "$(dirname "$2")" "$(dirname "$3")"; echo $(($0 + $1)) | tee "$2" > "$3"'
+            return dsl.ContainerSpec(image="python:3.11", command=["sh", "-c", script],
+                                     args=[a, b, out.path, total])
 
-        @dsl.component(base_image="python:3.11")
+        @dsl.container_component
         def verify(data: dsl.Input[dsl.Dataset], total: int, expected: int):
-            with open(data.path) as f:
-                stored = int(f.read())
-            assert stored == total == expected, f"{stored}, {total}, {expected}"
+            script = 'echo "stored=$(cat "$0") total=$1 expected=$2"; test "$(cat "$0")" = "$2" && test "$1" = "$2"'
+            return dsl.ContainerSpec(image="python:3.11", command=["sh", "-c", script],
+                                     args=[data.path, total, expected])
 
         @dsl.pipeline(name="smoke-happy-path")
         def pipeline(a: int, b: int, expected: int):
             first = add(a=a, b=b)
-            verify(data=first.outputs["out"], total=first.outputs["Output"], expected=expected)
+            verify(data=first.outputs["out"], total=first.outputs["total"], expected=expected)
 
         return submit(pipeline, "happy-path", {"a": 2, "b": 3, "expected": 5})
 
@@ -108,9 +109,10 @@ def kubeflow_smoke_test():
     def submit_failure_path() -> str:
         from kfp import dsl
 
-        @dsl.component(base_image="python:3.11")
+        @dsl.container_component
         def fail():
-            raise RuntimeError("Intentional failure for smoke test")
+            return dsl.ContainerSpec(image="python:3.11", command=["sh", "-c"],
+                                     args=["echo 'Intentional failure for smoke test'; exit 1"])
 
         @dsl.pipeline(name="smoke-failure-path")
         def pipeline():
